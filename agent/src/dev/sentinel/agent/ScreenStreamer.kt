@@ -7,11 +7,12 @@ import android.os.Bundle
 import java.io.DataOutputStream
 
 /**
- * Encodes the main display to H.264 and writes it to the video socket. Restarts the encoder
+ * Encodes one display to H.264 and writes it to the video socket. Restarts the encoder
  * whenever the display size changes (rotation), announcing the new size with a session packet.
  */
 class ScreenStreamer(
     private val out: DataOutputStream,
+    private val displayId: Int,
     private val maxSize: Int,
     private val bitRate: Int,
     private val maxFps: Int,
@@ -30,7 +31,8 @@ class ScreenStreamer(
         startRotationWatcher()
         while (true) {
             resetRequested = false
-            val display = Displays.mainDisplaySize()
+            val details = Displays.details(displayId) ?: throw IllegalStateException("display $displayId is gone")
+            val display = details.size
             val frame = scaled(display)
             displaySize = display
             frameSize = frame
@@ -39,7 +41,7 @@ class ScreenStreamer(
             val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             codec.configure(format(frame), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surface = codec.createInputSurface()
-            val mirror = Displays.mirror(surface, display, frame.width, frame.height)
+            val mirror = Displays.mirror(surface, details, frame.width, frame.height)
             codec.start()
             this.codec = codec
             try {
@@ -100,7 +102,7 @@ class ScreenStreamer(
         Thread({
             while (true) {
                 Thread.sleep(300)
-                val now = runCatching { Displays.mainDisplaySize() }.getOrNull() ?: continue
+                val now = runCatching { Displays.details(displayId)?.size }.getOrNull() ?: continue
                 if (now != displaySize) resetRequested = true
             }
         }, "sentinel-rotation").apply { isDaemon = true }.start()

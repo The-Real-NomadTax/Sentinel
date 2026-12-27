@@ -18,10 +18,11 @@ import java.lang.reflect.Method
  *   4 TEXT    length i32 | UTF-8 bytes
  *   5 KEY_FRAME_REQUEST  (no payload)
  * Positions are in the pixel space of the video frame the desktop is showing; events for a
- * frame size that no longer matches (mid-rotation) are dropped.
+ * frame size that no longer matches (mid-rotation) are dropped. Every event goes to the display
+ * being streamed.
  */
-class InputHandler(private val streamer: ScreenStreamer) {
-    private val injector = Injector()
+class InputHandler(private val streamer: ScreenStreamer, displayId: Int) {
+    private val injector = Injector(displayId)
     private val keyMap: KeyCharacterMap by lazy { KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD) }
     private var touchDownTime = 0L
 
@@ -112,8 +113,11 @@ class InputHandler(private val streamer: ScreenStreamer) {
     }
 }
 
-/** InputManager's hidden injectInputEvent, from InputManagerGlobal on Android 14+. */
-private class Injector {
+/**
+ * InputManager's hidden injectInputEvent, from InputManagerGlobal on Android 14+. Events for a
+ * display other than the main one are tagged with its id (hidden `InputEvent.setDisplayId`).
+ */
+private class Injector(private val displayId: Int) {
     private val manager: Any
     private val inject: Method
 
@@ -133,7 +137,12 @@ private class Injector {
         inject = i
     }
 
+    private val setDisplayId: Method? = if (displayId == 0) null else runCatching {
+        InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+    }.onFailure { log("input: can't target display $displayId ($it)") }.getOrNull()
+
     fun inject(event: InputEvent) {
+        setDisplayId?.invoke(event, displayId)
         // Mode 0 = INJECT_INPUT_EVENT_MODE_ASYNC: don't wait for the app to handle it.
         inject.invoke(manager, event, 0)
     }

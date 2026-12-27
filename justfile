@@ -43,6 +43,10 @@ install apk:
 apps *packages:
     cargo run --release -p sentinel-core --example apps_probe -- "$@"
 
+# Headless multi-screen check: list screens, mirror all at once, save a screenshot of each
+displays *out_dir:
+    cargo run --release -p sentinel-core --example displays_probe -- "$@"
+
 # Show connected devices
 devices:
     adb devices -l

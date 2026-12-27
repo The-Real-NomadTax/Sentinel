@@ -12,20 +12,29 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use sentinel_core::{
-    Device, DeviceInfo, DeviceState, Mirror, MirrorConfig, MirrorStatus, PixelFormat, adb, device_info, media,
+    Device, DeviceInfo, DeviceState, DisplayInfo, Mirror, MirrorConfig, MirrorStatus, PixelFormat, adb, device_info,
+    list_displays, media,
 };
 
 use crate::{
     apps::AppsPanel,
     dashboard,
     popout::PopoutWindow,
-    screen::{self, ScreenState},
+    screen::{self, ScreenState, ScreenView},
     theme::*,
 };
 
 const FRAME_POLL: Duration = Duration::from_millis(8);
 const DEVICE_POLL: Duration = Duration::from_secs(2);
 const INFO_POLL: Duration = Duration::from_secs(5);
+const SIDEBAR_WIDTH: f32 = 280.;
+/// A replaced video frame is freed once the windows have rendered this many more times…
+const RETIRE_AFTER_RENDERS: u64 = 4;
+/// …and this long has passed, or after `RETIRE_MAX_AGE` regardless (no window is drawing).
+const RETIRE_MIN_AGE: Duration = Duration::from_millis(50);
+const RETIRE_MAX_AGE: Duration = Duration::from_millis(500);
+/// Approximate height of the Dashboard/Screen/Apps tab bar.
+const TAB_BAR_HEIGHT: f32 = 38.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -52,15 +61,33 @@ struct InstallJob {
     state: InstallState,
 }
 
+/// Mirroring of one of the device's screens.
+struct Session {
+    mirror: Mirror,
+    image: Option<Arc<RenderImage>>,
+    /// The session has stopped or failed, and that has been handled.
+    ended: bool,
+}
+
 pub struct SentinelApp {
     devices: Vec<Device>,
     device_error: Option<String>,
     selected: Option<String>,
-    mirror: Option<Mirror>,
-    screen: Option<Arc<RenderImage>>,
+    /// The selected device's screens (empty until listed, or if listing failed: then only the
+    /// main screen is offered).
+    displays: Vec<DisplayInfo>,
+    /// Device whose screens are in `displays` (or being listed).
+    displays_for: Option<String>,
+    displays_in_flight: bool,
+    /// Screens the user chose to show; `None` = all of them.
+    shown_displays: Option<Vec<u32>>,
+    /// One per shown screen while mirroring, in display order.
+    sessions: Vec<Session>,
     /// Keyboard focus for sending typing to the phone.
     screen_focus: FocusHandle,
-    finger_down: Rc<Cell<bool>>,
+    finger_down: Rc<Cell<Option<u32>>>,
+    /// The screen typing and the buttons under the screens go to.
+    active_display: Rc<Cell<u32>>,
     /// The pop-out screen window, while the screen is popped out.
     popout: Option<WindowHandle<PopoutWindow>>,
     /// A pop-out window has been requested but not opened yet.
@@ -81,6 +108,12 @@ pub struct SentinelApp {
     record_when_ready: bool,
     /// Last repaint for the recording timer.
     last_tick: Instant,
+    /// Video frames no longer shown, waiting until the GPU is surely done drawing them. GPUI
+    /// destroys an image's texture immediately, and destroying one that a frame still in
+    /// flight uses hangs the GPU (seen on NVIDIA: the window freezes for good).
+    retired_images: Vec<(Arc<RenderImage>, u64, Instant)>,
+    /// Renders of any window showing the screens, to tell when retired frames are safe to free.
+    render_count: Cell<u64>,
     _quit_subscription: gpui::Subscription,
 }
 
@@ -91,17 +124,21 @@ impl SentinelApp {
         Self::spawn_info_poller(cx);
         // Stop the stream on quit so the phone-side server and the adb port forward are cleaned up.
         let quit = cx.on_app_quit(|this, _| {
-            let mirror = this.mirror.take();
-            async move { drop(mirror) }
+            let sessions = std::mem::take(&mut this.sessions);
+            async move { drop(sessions) }
         });
         Self {
             devices: Vec::new(),
             device_error: None,
             selected: None,
-            mirror: None,
-            screen: None,
+            displays: Vec::new(),
+            displays_for: None,
+            displays_in_flight: false,
+            shown_displays: None,
+            sessions: Vec::new(),
             screen_focus: cx.focus_handle(),
-            finger_down: Rc::new(Cell::new(false)),
+            finger_down: Rc::new(Cell::new(None)),
+            active_display: Rc::new(Cell::new(0)),
             popout: None,
             popout_opening: false,
             installs: Vec::new(),
@@ -115,20 +152,61 @@ impl SentinelApp {
             screenshot_in_flight: false,
             record_when_ready: false,
             last_tick: Instant::now(),
+            retired_images: Vec::new(),
+            render_count: Cell::new(0),
             _quit_subscription: quit,
         }
     }
 
-    /// Everything a window needs to draw the mirrored screen.
+    /// Everything a window needs to draw the mirrored screens.
     pub fn screen_state(&self) -> ScreenState {
+        let screens: Vec<ScreenView> = self
+            .sessions
+            .iter()
+            .map(|session| {
+                let id = session.mirror.display_id();
+                let info = self.displays.iter().find(|d| d.id == id);
+                let native_size = info.map(|d| (d.width, d.height)).unwrap_or((1080, 1920));
+                ScreenView {
+                    display_id: id,
+                    label: DisplayInfo::label(&self.displays, id).into(),
+                    native_size,
+                    image: session.image.clone(),
+                    status: session.mirror.status(),
+                    controller: session.mirror.controller(),
+                }
+            })
+            .collect();
+        // Typing goes to a screen that's actually shown.
+        if !screens.iter().any(|s| s.display_id == self.active_display.get())
+            && let Some(first) = screens.first()
+        {
+            self.active_display.set(first.display_id);
+        }
         ScreenState {
-            image: self.screen.clone(),
-            status: self.mirror.as_ref().map(|m| m.status()),
+            screens,
             has_device: self.selected.is_some(),
-            controller: self.mirror.as_ref().and_then(|m| m.controller()),
             focus: self.screen_focus.clone(),
             finger_down: self.finger_down.clone(),
+            active: self.active_display.clone(),
         }
+    }
+
+    fn mirroring(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    /// Ids of the screens to mirror: the user's choice, or every screen.
+    fn effective_displays(&self) -> Vec<u32> {
+        if self.displays.is_empty() {
+            return vec![0];
+        }
+        let all = self.displays.iter().map(|d| d.id);
+        let chosen: Vec<u32> = match &self.shown_displays {
+            Some(shown) => all.filter(|id| shown.contains(id)).collect(),
+            None => all.collect(),
+        };
+        if chosen.is_empty() { vec![self.displays[0].id] } else { chosen }
     }
 
     // ---- background loops -------------------------------------------------------------
@@ -218,9 +296,9 @@ impl SentinelApp {
                     self.info_error = None;
                 }
                 let fetch_now = self.info.is_none() && self.info_error.is_none();
-                if self.auto_mirror && self.mirror.is_none() && let Some(serial) = self.selected.clone() {
+                if self.auto_mirror && !self.mirroring() && let Some(serial) = self.selected.clone() {
                     self.auto_mirror = false;
-                    self.start_mirror(serial);
+                    self.start_mirror(serial, cx);
                     self.tab = Tab::Screen;
                 }
                 if self.devices != devices {
@@ -231,6 +309,9 @@ impl SentinelApp {
                     self.refresh_info(cx);
                 }
                 self.sync_apps_device(cx);
+                if self.displays_for != self.selected {
+                    self.refresh_displays(cx);
+                }
             }
             Err(err) => {
                 self.device_error = Some(format!("{err:#}"));
@@ -246,19 +327,59 @@ impl SentinelApp {
             self.last_tick = Instant::now();
             cx.notify();
         }
-        let Some(mirror) = &self.mirror else { return };
-        if let Some(frame) = mirror.take_frame() {
-            let image = Arc::new(screen::to_render_image(frame));
-            // Free the previous frame's GPU texture (in every window), otherwise each frame leaks one.
-            if let Some(old) = self.screen.replace(image) {
-                cx.drop_image(old, None);
+        let mut finished = Vec::new();
+        let mut retired = Vec::new();
+        for session in &mut self.sessions {
+            if let Some(frame) = session.mirror.take_frame() {
+                let image = Arc::new(screen::to_render_image(frame));
+                if let Some(old) = session.image.replace(image) {
+                    retired.push(old);
+                }
+                cx.notify();
+            } else if !session.ended
+                && !matches!(session.mirror.status(), MirrorStatus::Streaming { .. } | MirrorStatus::Starting)
+            {
+                // The session ended (e.g. phone unplugged): report any recording it finished,
+                // and repaint once so a failure/stop message shows up.
+                session.ended = true;
+                finished.extend(session.mirror.stop_recording());
+                cx.notify();
             }
-            cx.notify();
-        } else if !matches!(mirror.status(), MirrorStatus::Streaming { .. } | MirrorStatus::Starting) {
-            // The session ended (e.g. phone unplugged): report any recording it finished.
-            self.stop_recording(cx);
-            // Repaint once so a failure/stop message shows up.
-            cx.notify();
+        }
+        for image in retired {
+            self.retire_image(image);
+        }
+        self.free_retired_images(cx);
+        if !finished.is_empty() {
+            self.report_recordings(finished, cx);
+        }
+    }
+
+    /// A window that draws the screens is rendering a new frame.
+    pub fn note_render(&self) {
+        self.render_count.set(self.render_count.get() + 1);
+    }
+
+    /// Stop showing `image`; its GPU texture is freed later by [`Self::free_retired_images`].
+    fn retire_image(&mut self, image: Arc<RenderImage>) {
+        self.retired_images.push((image, self.render_count.get(), Instant::now()));
+    }
+
+    /// Free the GPU textures of retired frames that no frame in flight can still be drawing.
+    /// GPUI waits for the previous frame's GPU work before drawing the next, so a few renders
+    /// after an image was replaced, nothing uses it any more. Without freeing, every frame
+    /// would leak a texture.
+    fn free_retired_images(&mut self, cx: &mut Context<Self>) {
+        let renders = self.render_count.get();
+        let now = Instant::now();
+        let (free, keep): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.retired_images).into_iter().partition(|(_, retired_at, when)| {
+                let age = now - *when;
+                (renders >= retired_at + RETIRE_AFTER_RENDERS && age >= RETIRE_MIN_AGE) || age >= RETIRE_MAX_AGE
+            });
+        self.retired_images = keep;
+        for (image, _, _) in free {
+            cx.drop_image(image, None);
         }
     }
 
@@ -272,8 +393,110 @@ impl SentinelApp {
             self.info_error = None;
             self.refresh_info(cx);
             self.sync_apps_device(cx);
+            self.refresh_displays(cx);
             cx.notify();
         }
+    }
+
+    /// List the selected device's screens in the background, then update the mirrored ones.
+    fn refresh_displays(&mut self, cx: &mut Context<Self>) {
+        if self.displays_for != self.selected {
+            // Another device: forget the old one's screens and the user's choice of them.
+            self.displays.clear();
+            self.shown_displays = None;
+            self.displays_for = self.selected.clone();
+        }
+        let ready = self.selected.as_ref().filter(|s| self.devices.iter().any(|d| &&d.serial == s && d.is_ready()));
+        let Some(serial) = ready.cloned() else {
+            // Not ready yet: try again once it is.
+            self.displays_for = None;
+            return;
+        };
+        if self.displays_in_flight {
+            return;
+        }
+        self.displays_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let fetch_serial = serial.clone();
+            let result = cx.background_executor().spawn(async move { list_displays(&fetch_serial) }).await;
+            this.update(cx, |this, cx| {
+                this.displays_in_flight = false;
+                if this.selected.as_deref() != Some(serial.as_str()) {
+                    // The selection changed meanwhile; list the new device's screens instead.
+                    this.refresh_displays(cx);
+                    return;
+                }
+                match result {
+                    Ok(displays) => {
+                        if this.displays != displays {
+                            this.displays = displays;
+                            this.sync_sessions(cx);
+                            cx.notify();
+                        }
+                    }
+                    // Without a list, the main screen is all we offer.
+                    Err(err) => eprintln!("couldn't list displays: {err:#}"),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show or hide one of the device's screens (at least one stays shown).
+    fn toggle_display(&mut self, id: u32, cx: &mut Context<Self>) {
+        let mut shown = self.effective_displays();
+        if let Some(ix) = shown.iter().position(|d| *d == id) {
+            if shown.len() == 1 {
+                return;
+            }
+            shown.remove(ix);
+        } else {
+            shown.push(id);
+            self.active_display.set(id);
+        }
+        self.shown_displays = Some(shown);
+        self.sync_sessions(cx);
+        cx.notify();
+    }
+
+    /// While mirroring, start and stop sessions so exactly the shown screens are mirrored.
+    fn sync_sessions(&mut self, cx: &mut Context<Self>) {
+        if !self.mirroring() {
+            return;
+        }
+        let Some(serial) = self.sessions.first().map(|s| s.mirror.serial().to_string()) else { return };
+        let wanted = self.effective_displays();
+        let mut old: Vec<Session> = std::mem::take(&mut self.sessions);
+        for id in wanted {
+            match old.iter().position(|s| s.mirror.display_id() == id) {
+                Some(ix) => self.sessions.push(old.remove(ix)),
+                None => self.sessions.push(Self::start_session(&serial, id)),
+            }
+        }
+        // Screens no longer shown: finish their recordings, then stop them off the UI thread.
+        let finished: Vec<_> = old.iter().filter_map(|s| s.mirror.stop_recording()).collect();
+        for session in old {
+            self.drop_session(session, cx);
+        }
+        if !finished.is_empty() {
+            self.report_recordings(finished, cx);
+        }
+    }
+
+    fn start_session(serial: &str, display_id: u32) -> Session {
+        // GPUI textures are BGRA, so ask core to convert while decoding.
+        let config = MirrorConfig { pixel_format: PixelFormat::Bgra8, display_id, ..Default::default() };
+        Session { mirror: Mirror::start(serial, config), image: None, ended: false }
+    }
+
+    fn drop_session(&mut self, session: Session, cx: &mut Context<Self>) {
+        if let Some(old) = session.image {
+            self.retire_image(old);
+        }
+        let mirror = session.mirror;
+        // Stopping joins the decode thread; do it off the UI thread.
+        cx.background_executor().spawn(async move { drop(mirror) }).detach();
     }
 
     /// Tell the Apps tab which device to list (only once it's ready to talk to).
@@ -293,45 +516,48 @@ impl SentinelApp {
     }
 
     fn toggle_mirror(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.mirror.is_some() {
+        if self.mirroring() {
             self.stop_mirror(cx);
         } else if let Some(serial) = self.selected.clone() {
-            self.start_mirror(serial);
+            self.start_mirror(serial, cx);
             self.tab = Tab::Screen;
         }
         cx.notify();
     }
 
-    fn start_mirror(&mut self, serial: String) {
-        // GPUI textures are BGRA, so ask core to convert while decoding.
-        let config = MirrorConfig { pixel_format: PixelFormat::Bgra8, ..Default::default() };
-        self.mirror = Some(Mirror::start(serial, config));
+    fn start_mirror(&mut self, serial: String, cx: &mut Context<Self>) {
+        self.sessions = self.effective_displays().into_iter().map(|id| Self::start_session(&serial, id)).collect();
+        // Pick up screens that were switched on or connected since they were last listed.
+        self.refresh_displays(cx);
     }
 
     fn stop_mirror(&mut self, cx: &mut Context<Self>) {
         self.record_when_ready = false;
         self.stop_recording(cx);
         self.pop_in(cx);
-        if let Some(mirror) = self.mirror.take() {
-            // Stopping joins the decode thread; do it off the UI thread.
-            cx.background_executor().spawn(async move { drop(mirror) }).detach();
-        }
-        if let Some(old) = self.screen.take() {
-            cx.drop_image(old, None);
+        for session in std::mem::take(&mut self.sessions) {
+            self.drop_session(session, cx);
         }
     }
 
-    /// Name used in screenshot/recording file names.
-    fn device_label(&self) -> String {
+    /// Name used in screenshot/recording file names; includes the screen on a multi-screen device.
+    fn device_label(&self, display_id: u32) -> String {
         let serial = self.selected.clone().unwrap_or_default();
-        self.devices
+        let model = self
+            .devices
             .iter()
             .find(|d| d.serial == serial)
             .and_then(|d| d.model.clone())
-            .unwrap_or(serial)
+            .unwrap_or(serial);
+        if self.displays.len() > 1 {
+            format!("{model}_{}", DisplayInfo::label(&self.displays, display_id))
+        } else {
+            model
+        }
     }
 
-    /// Save a full-resolution screenshot on this computer (works without mirroring).
+    /// Save full-resolution screenshots of the shown screens on this computer (works without
+    /// mirroring).
     fn take_screenshot(&mut self, cx: &mut Context<Self>) {
         let Some(serial) = self.selected.clone() else { return };
         if self.screenshot_in_flight {
@@ -339,13 +565,31 @@ impl SentinelApp {
         }
         self.screenshot_in_flight = true;
         self.media_notice = Some(MediaNotice::Busy("Taking screenshot…"));
-        let name = self.device_label();
+        let targets: Vec<(Option<u64>, String)> = self
+            .effective_displays()
+            .into_iter()
+            .map(|id| {
+                let physical = self.displays.iter().find(|d| d.id == id).and_then(|d| d.physical_id);
+                (physical.filter(|_| self.displays.len() > 1), self.device_label(id))
+            })
+            .collect();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { media::save_screenshot(&serial, &name) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    targets
+                        .iter()
+                        .map(|(physical, name)| media::save_screenshot(&serial, *physical, name))
+                        .collect::<anyhow::Result<Vec<_>>>()
+                })
+                .await;
             this.update(cx, |this, cx| {
                 this.screenshot_in_flight = false;
                 this.media_notice = Some(match result {
-                    Ok(path) => MediaNotice::Saved { what: "Screenshot", path },
+                    Ok(paths) => MediaNotice::Saved {
+                        what: if paths.len() > 1 { "Screenshots" } else { "Screenshot" },
+                        path: paths[0].clone(),
+                    },
                     Err(err) => MediaNotice::Failed(format!("Screenshot failed: {err:#}")),
                 });
                 cx.notify();
@@ -357,7 +601,7 @@ impl SentinelApp {
     }
 
     fn is_recording(&self) -> bool {
-        self.mirror.as_ref().is_some_and(|m| m.recording_status().is_some())
+        self.sessions.iter().any(|s| s.mirror.recording_status().is_some())
     }
 
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
@@ -372,8 +616,8 @@ impl SentinelApp {
             return;
         }
         let Some(serial) = self.selected.clone() else { return };
-        if self.mirror.is_none() {
-            self.start_mirror(serial);
+        if !self.mirroring() {
+            self.start_mirror(serial, cx);
             self.tab = Tab::Screen;
         }
         self.record_when_ready = true;
@@ -382,46 +626,67 @@ impl SentinelApp {
         cx.notify();
     }
 
+    /// Start recording each screen as soon as it's streaming (each to its own file).
     fn try_start_recording(&mut self, cx: &mut Context<Self>) {
         if !self.record_when_ready {
             return;
         }
-        let Some(mirror) = &self.mirror else {
-            self.record_when_ready = false;
-            return;
-        };
-        match mirror.status() {
-            MirrorStatus::Starting => {}
-            MirrorStatus::Streaming { .. } => {
-                self.record_when_ready = false;
-                let path = media::default_recording_path(&self.device_label());
-                if let Err(err) = mirror.start_recording(path) {
-                    self.media_notice = Some(MediaNotice::Failed(format!("Couldn't start recording: {err:#}")));
+        let mut waiting = false;
+        for session in &self.sessions {
+            let mirror = &session.mirror;
+            match mirror.status() {
+                MirrorStatus::Starting => waiting = true,
+                MirrorStatus::Streaming { .. } if mirror.recording_status().is_none() => {
+                    let path = media::default_recording_path(&self.device_label(mirror.display_id()));
+                    if let Err(err) = mirror.start_recording(path) {
+                        self.media_notice = Some(MediaNotice::Failed(format!("Couldn't start recording: {err:#}")));
+                    }
+                    self.last_tick = Instant::now();
+                    cx.notify();
                 }
-                self.last_tick = Instant::now();
-                cx.notify();
+                _ => {}
             }
-            MirrorStatus::Stopped | MirrorStatus::Failed(_) => self.record_when_ready = false,
+        }
+        if !waiting {
+            self.record_when_ready = false;
         }
     }
 
-    /// Stop recording (if any) and finish the file.
+    /// Stop recording (if any) and finish the files.
     fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        let Some(result) = self.mirror.as_ref().and_then(|m| m.stop_recording()) else { return };
-        self.media_notice = Some(match result {
-            Ok(files) if files.is_empty() => MediaNotice::Failed("Nothing was recorded: no video arrived".into()),
-            Ok(files) => MediaNotice::Saved {
+        let results: Vec<_> = self.sessions.iter().filter_map(|s| s.mirror.stop_recording()).collect();
+        if !results.is_empty() {
+            self.report_recordings(results, cx);
+        }
+    }
+
+    /// Show the outcome of finished recordings (one result per screen).
+    fn report_recordings(&mut self, results: Vec<anyhow::Result<Vec<PathBuf>>>, cx: &mut Context<Self>) {
+        let mut files = Vec::new();
+        for result in results {
+            match result {
+                Ok(f) => files.extend(f),
+                Err(err) => {
+                    self.media_notice = Some(MediaNotice::Failed(format!("{err:#}")));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.media_notice = Some(match files.first() {
+            None => MediaNotice::Failed("Nothing was recorded: no video arrived".into()),
+            Some(first) => MediaNotice::Saved {
                 what: if files.len() > 1 { "Recordings" } else { "Recording" },
-                path: files[0].clone(),
+                path: first.clone(),
             },
-            Err(err) => MediaNotice::Failed(format!("{err:#}")),
         });
         cx.notify();
     }
 
     fn render_media(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_device = self.selected.as_ref().is_some_and(|s| self.devices.iter().any(|d| &d.serial == s && d.is_ready()));
-        let recording = self.mirror.as_ref().and_then(|m| m.recording_status());
+        let statuses: Vec<_> = self.sessions.iter().filter_map(|s| s.mirror.recording_status()).collect();
+        let recording = statuses.first().cloned();
         let record_label: SharedString = match (&recording, self.record_when_ready) {
             (Some(status), _) => {
                 let secs = status.duration.as_secs();
@@ -437,6 +702,7 @@ impl SentinelApp {
             let text = match (&status.error, status.waiting_for_key_frame) {
                 (Some(err), _) => format!("Recording error: {err}"),
                 (None, true) => "Waiting for the first frame…".into(),
+                (None, false) if statuses.len() > 1 => format!("● REC  {} screens", statuses.len()),
                 (None, false) => format!("● REC  {file}"),
             };
             let color = if status.error.is_some() { ERR } else { RECORD };
@@ -512,7 +778,9 @@ impl SentinelApp {
             return;
         }
         let state = self.screen_state();
-        let window_size = if state.is_portrait() { size(px(480.), px(940.)) } else { size(px(1000.), px(560.)) };
+        // Room for every shown screen; the header bar adds about 45px.
+        let mut window_size = state.preferred_size(900.);
+        window_size.height += px(45.);
         let title = match state.device_name() {
             Some(name) => format!("{name} - Sentinel"),
             None => "Screen - Sentinel".into(),
@@ -654,9 +922,10 @@ impl SentinelApp {
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_device = self.selected.is_some();
-        let mirroring = self.mirror.is_some();
+        let mirroring = self.mirroring();
         let popped_out = self.popout.is_some();
         let media = self.render_media(cx);
+        let display_picker = self.render_display_picker(cx);
 
         let mut devices = div().flex().flex_col().gap_1();
         if let Some(err) = &self.device_error {
@@ -726,7 +995,7 @@ impl SentinelApp {
         div()
             .flex()
             .flex_col()
-            .w(px(280.))
+            .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_none()
             .gap_4()
@@ -743,6 +1012,7 @@ impl SentinelApp {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .children(display_picker)
                     .child(button(
                         "mirror",
                         if mirroring { "Stop mirroring" } else { "Start mirroring" },
@@ -779,7 +1049,54 @@ impl SentinelApp {
             .child(div().flex().flex_col().gap_1().children(installs))
     }
 
-    fn render_main_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Chips to choose which screens to show, on a device with more than one.
+    fn render_display_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.displays.len() < 2 {
+            return None;
+        }
+        let shown = self.effective_displays();
+        let chips = self.displays.iter().map(|d| {
+            let on = shown.contains(&d.id);
+            let id = d.id;
+            let detail = format!("{}×{}{}", d.width, d.height, if d.off { " · off" } else { "" });
+            div()
+                .id(("display", d.id as usize))
+                .flex_1()
+                .min_w(px(100.))
+                .flex()
+                .flex_col()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if on { ACCENT } else { BORDER }))
+                .bg(rgb(if on { PANEL_HOVER } else { PANEL }))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(PANEL_HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_display(id, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_sm()
+                        .child(div().size_2().rounded_full().bg(rgb(if on { ACCENT } else { BORDER })))
+                        .child(DisplayInfo::label(&self.displays, d.id)),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(detail))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(rgb(MUTED)).child("Screens to show"))
+                .child(div().flex().flex_wrap().gap_2().children(chips))
+                .into_any_element(),
+        )
+    }
+
+    fn render_main_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = |id: &'static str, label: &'static str, which: Tab, cx: &mut Context<Self>| {
             let active = self.tab == which;
             div()
@@ -807,7 +1124,7 @@ impl SentinelApp {
 
         let content = match self.tab {
             Tab::Dashboard => dashboard::render(self.info.as_ref(), self.info_error.as_deref(), self.selected.is_some()),
-            Tab::Screen => self.render_screen_tab(cx),
+            Tab::Screen => self.render_screen_tab(window, cx),
             Tab::Apps => self.apps.clone().into_any_element(),
         };
         div()
@@ -819,9 +1136,13 @@ impl SentinelApp {
             .into_any_element()
     }
 
-    fn render_screen_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_screen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.popout.is_none() {
-            return screen::render(&self.screen_state());
+            // The screen area: the window minus the sidebar and the tab bar.
+            let mut available = window.viewport_size();
+            available.width -= px(SIDEBAR_WIDTH);
+            available.height -= px(TAB_BAR_HEIGHT);
+            return screen::render(&self.screen_state(), available);
         }
         div()
             .size_full()
@@ -853,7 +1174,8 @@ impl SentinelApp {
 }
 
 impl Render for SentinelApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.note_render();
         div()
             .id("root")
             .flex()
@@ -865,7 +1187,7 @@ impl Render for SentinelApp {
                 this.install(paths.paths().to_vec(), cx);
             }))
             .child(self.render_sidebar(cx))
-            .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(self.render_main_pane(cx)))
+            .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(self.render_main_pane(window, cx)))
     }
 }
 

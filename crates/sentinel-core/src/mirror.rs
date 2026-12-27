@@ -43,6 +43,8 @@ pub struct MirrorConfig {
     pub pixel_format: PixelFormat,
     /// Accept input (touch, keys) from the computer. See [`Mirror::controller`].
     pub control: bool,
+    /// Which screen to mirror and send input to (see [`crate::displays`]); 0 is the main one.
+    pub display_id: u32,
 }
 
 impl Default for MirrorConfig {
@@ -53,6 +55,7 @@ impl Default for MirrorConfig {
             max_fps: 60,
             pixel_format: PixelFormat::Rgba8,
             control: true,
+            display_id: 0,
         }
     }
 }
@@ -102,6 +105,7 @@ impl Shared {
 /// A running mirroring session. Dropping it stops the stream and cleans up.
 pub struct Mirror {
     serial: String,
+    display_id: u32,
     shared: Arc<Shared>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -110,6 +114,7 @@ impl Mirror {
     /// Start mirroring `serial`. Returns immediately; watch [`Mirror::status`] for progress.
     pub fn start(serial: impl Into<String>, config: MirrorConfig) -> Self {
         let serial = serial.into();
+        let display_id = config.display_id;
         let shared = Arc::new(Shared::default());
         shared.set_status(MirrorStatus::Starting);
 
@@ -131,11 +136,16 @@ impl Mirror {
                 .expect("failed to spawn mirror thread")
         };
 
-        Self { serial, shared, thread: Some(thread) }
+        Self { serial, display_id, shared, thread: Some(thread) }
     }
 
     pub fn serial(&self) -> &str {
         &self.serial
+    }
+
+    /// The screen this session mirrors.
+    pub fn display_id(&self) -> u32 {
+        self.display_id
     }
 
     pub fn status(&self) -> MirrorStatus {
@@ -217,10 +227,10 @@ fn cleanup(shared: &Shared) {
 }
 
 fn run_session(serial: &str, config: &MirrorConfig, shared: &Shared) -> Result<()> {
-    agent::push(serial)?;
-
     // A random socket name lets several sessions coexist on one device.
     let socket_name = format!("sentinel_{:08x}", random_id());
+    let jar = agent::session_device_path(&socket_name);
+    agent::push_to(serial, &jar)?;
     let port = adb::run(Some(serial), &["forward", "tcp:0", &format!("localabstract:{socket_name}")])?
         .trim()
         .parse::<u16>()
@@ -229,11 +239,12 @@ fn run_session(serial: &str, config: &MirrorConfig, shared: &Shared) -> Result<(
 
     let agent_cmd = format!(
         "CLASSPATH={path} app_process / {main} socket={socket_name} cleanup={path} \
-         max_size={} bit_rate={} max_fps={}",
+         display={} max_size={} bit_rate={} max_fps={}",
+        config.display_id,
         config.max_size,
         config.bit_rate,
         config.max_fps,
-        path = agent::DEVICE_PATH,
+        path = jar,
         main = agent::MAIN_CLASS,
     );
     let mut child = adb::command(Some(serial))
@@ -446,7 +457,10 @@ impl Drop for ForwardGuard {
     }
 }
 
+/// Unique per session: several sessions (one per screen) often start in the same instant.
 fn random_id() -> u32 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    (nanos as u32) ^ std::process::id().rotate_left(16)
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed) as u32;
+    (nanos as u32) ^ std::process::id().rotate_left(16) ^ n.wrapping_mul(0x9e37_79b9)
 }

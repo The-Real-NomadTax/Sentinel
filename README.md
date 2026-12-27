@@ -13,6 +13,22 @@ screenshots and screen recording saved on your computer, and APK install. Ctrl+Q
   arrows, Tab, Esc and Ctrl+letter shortcuts (Ctrl+A/C/V…) work
 - Buttons under the screen: Back, Home, Recents, Volume −/+, Power
 
+## Devices with more than one screen
+
+Dual-screen handhelds like the AYN Thor (and foldables with a cover screen, or a phone driving an
+external display) show every screen at once, stacked or side by side, whichever draws them
+larger, at their real relative sizes. Under **Screen** in the sidebar, **Screens to show** turns
+each one on or off.
+
+- Touches go to the screen you click. Typing and the buttons under the screens go to the screen
+  clicked last (its label says “keys go here”).
+- **Screenshot** saves one PNG per shown screen; **Record** saves one MP4 per shown screen. File
+  names include the screen, e.g. `Screenshot_AYN-Thor_Screen-2_….png`.
+- Each screen is its own mirroring session (its own agent and adb forward), so screens can be
+  added or removed while mirroring without disturbing the others.
+
+`just displays` lists a device's screens and mirrors them all for a few seconds, headless.
+
 ## Layout
 
 ```

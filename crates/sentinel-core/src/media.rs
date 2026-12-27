@@ -37,10 +37,16 @@ pub fn timestamped_name(kind: &str, device: &str, ext: &str) -> String {
     format!("{kind}_{device}_{stamp}.{ext}")
 }
 
-/// Capture the screen as PNG bytes at the device's full resolution.
-pub fn screenshot_png(serial: &str) -> Result<Vec<u8>> {
+/// Capture a screen as PNG bytes at its full resolution. `physical_display` picks one screen of
+/// a multi-screen device ([`crate::DisplayInfo::physical_id`]); `None` captures the main one.
+pub fn screenshot_png(serial: &str, physical_display: Option<u64>) -> Result<Vec<u8>> {
+    let mut args = vec!["exec-out".to_string(), "screencap".into()];
+    if let Some(id) = physical_display {
+        args.extend(["-d".into(), id.to_string()]);
+    }
+    args.push("-p".into());
     let output = adb::command(Some(serial))
-        .args(["exec-out", "screencap", "-p"])
+        .args(&args)
         .output()
         .context("failed to run adb screencap")?;
     if !output.status.success() {
@@ -52,9 +58,10 @@ pub fn screenshot_png(serial: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// Capture a screenshot into [`screenshots_dir`]. Returns the saved file.
-pub fn save_screenshot(serial: &str, device_name: &str) -> Result<PathBuf> {
-    let png = screenshot_png(serial)?;
+/// Capture a screenshot into [`screenshots_dir`]. Returns the saved file. `device_name` goes in
+/// the file name, so include the screen in it on a multi-screen device.
+pub fn save_screenshot(serial: &str, physical_display: Option<u64>, device_name: &str) -> Result<PathBuf> {
+    let png = screenshot_png(serial, physical_display)?;
     let dir = screenshots_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(timestamped_name("Screenshot", device_name, "png"));

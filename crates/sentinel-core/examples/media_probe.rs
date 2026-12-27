@@ -8,7 +8,7 @@ fn main() -> anyhow::Result<()> {
     let out: PathBuf = std::env::args().nth(1).map(Into::into).unwrap_or_else(std::env::temp_dir);
     let device = adb::list_devices()?.into_iter().find(|d| d.is_ready()).ok_or_else(|| anyhow::anyhow!("no device"))?;
 
-    let png = media::screenshot_png(&device.serial)?;
+    let png = media::screenshot_png(&device.serial, None)?;
     let shot = out.join("probe-screenshot.png");
     std::fs::write(&shot, &png)?;
     println!("screenshot: {} ({} bytes)", shot.display(), png.len());

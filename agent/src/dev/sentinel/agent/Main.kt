@@ -13,7 +13,11 @@
 //
 // control socket (desktop -> agent), see Input.kt for message layouts.
 //
-// With `mode=apps` the agent instead prints the installed apps to stdout and exits (Apps.kt).
+// Options (key=value args): socket=<name> (required), display=<id> (default 0, the main
+// display; capture and input both go to it), max_size, bit_rate, max_fps, cleanup=<jar path>.
+//
+// With `mode=apps` the agent instead prints the installed apps to stdout and exits (Apps.kt);
+// with `mode=displays` it prints the displays (Display.kt).
 package dev.sentinel.agent
 
 import android.net.LocalServerSocket
@@ -37,10 +41,11 @@ object Main {
         // Delete our own jar: the classes are already loaded, and nothing is left behind.
         opts["cleanup"]?.let { File(it).delete() }
 
-        if (opts["mode"] == "apps") {
+        val mode = opts["mode"]
+        if (mode == "apps" || mode == "displays") {
             Workarounds.apply()
             try {
-                Apps.list()
+                if (mode == "apps") Apps.list() else Displays.list()
             } catch (e: Throwable) {
                 log("fatal: $e")
                 e.printStackTrace()
@@ -56,11 +61,12 @@ object Main {
         val maxSize = opts["max_size"]?.toIntOrNull() ?: 1280
         val bitRate = opts["bit_rate"]?.toIntOrNull() ?: 8_000_000
         val maxFps = opts["max_fps"]?.toIntOrNull() ?: 60
+        val displayId = opts["display"]?.toIntOrNull() ?: 0
 
         Workarounds.apply()
 
         try {
-            run(socketName, maxSize, bitRate, maxFps)
+            run(socketName, displayId, maxSize, bitRate, maxFps)
         } catch (e: Throwable) {
             log("fatal: $e")
             e.printStackTrace()
@@ -69,7 +75,9 @@ object Main {
         exitProcess(0)
     }
 
-    private fun run(socketName: String, maxSize: Int, bitRate: Int, maxFps: Int) {
+    private fun run(socketName: String, displayId: Int, maxSize: Int, bitRate: Int, maxFps: Int) {
+        // Fail early, with a clear message, for a display that doesn't exist.
+        Displays.size(displayId)
         val server = LocalServerSocket(socketName)
         log("listening on @$socketName")
 
@@ -87,8 +95,8 @@ object Main {
         val controlSocket = server.accept()
         server.close()
 
-        val streamer = ScreenStreamer(video, maxSize, bitRate, maxFps)
-        val input = InputHandler(streamer)
+        val streamer = ScreenStreamer(video, displayId, maxSize, bitRate, maxFps)
+        val input = InputHandler(streamer, displayId)
 
         // When the desktop goes away either socket fails; then we're done.
         Thread({
